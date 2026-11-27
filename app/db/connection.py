@@ -20,6 +20,10 @@ async def init_db(app: FastAPI) -> AsyncMongoClient:
             unique=True,
             name="event_subscription_email_unique",
         )
+        await app.state.database["event_subscriptions"].create_index(
+            "subscribed_at",
+            name="event_subscription_subscribed_at",
+        )
         await app.state.database["member_accounts"].create_index(
             "email_normalized",
             unique=True,
@@ -62,6 +66,32 @@ async def init_db(app: FastAPI) -> AsyncMongoClient:
         await app.state.database["news"].create_index(
             [("published_at", -1)],
             name="news_published_at_desc",
+        )
+        await app.state.database["members"].create_index(
+            "joined_at",
+            name="member_joined_at",
+        )
+        await app.state.database["member_applications"].create_index(
+            [("submitted_at", -1)],
+            name="member_application_submitted_at",
+        )
+        await app.state.database["analytics_events"].create_index(
+            "occurred_at",
+            expireAfterSeconds=180 * 24 * 60 * 60,
+            name="analytics_event_ttl",
+        )
+        await app.state.database["analytics_events"].create_index(
+            [("event", 1), ("occurred_at", -1)],
+            name="analytics_event_by_type_and_date",
+        )
+        await app.state.database["analytics_events"].create_index(
+            [("visitor_id", 1), ("event", 1), ("occurred_at", -1)],
+            name="analytics_event_by_visitor",
+        )
+        await app.state.database["api_request_metrics"].create_index(
+            "occurred_at",
+            expireAfterSeconds=180 * 24 * 60 * 60,
+            name="api_request_metric_ttl",
         )
     except Exception:
         await client.close()

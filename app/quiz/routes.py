@@ -2,8 +2,9 @@ import json
 import random
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 
+from app.analytics.routes import record_server_event
 from app.quiz.schemas import (
     QuizQuestion,
     QuizQuestionWithAnswer,
@@ -57,7 +58,9 @@ async def get_quiz_questions() -> QuizResponse:
     response_model=QuizScoreResponse,
     status_code=status.HTTP_200_OK,
 )
-async def score_quiz(submission: QuizSubmission) -> QuizScoreResponse:
+async def score_quiz(
+    request: Request, submission: QuizSubmission
+) -> QuizScoreResponse:
     questions = {question.id: question for question in load_questions()}
     score = 0
 
@@ -78,6 +81,11 @@ async def score_quiz(submission: QuizSubmission) -> QuizScoreResponse:
             )
         score += submitted_answer.selected_answer == question.answer
 
+    await record_server_event(
+        getattr(request.app.state, "database", None),
+        event="quiz_completed",
+        path="/quiz",
+    )
     return QuizScoreResponse(
         status="success",
         data={"score": score, "total": len(submission.answers)},

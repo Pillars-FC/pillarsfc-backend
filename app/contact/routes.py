@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from resend.exceptions import ResendError
 from starlette.concurrency import run_in_threadpool
 
+from app.analytics.routes import record_server_event
 from app.contact.schemas import ContactResponse, ContactSubmission
 from app.core.config import get_settings
 from app.middlewares.rate_limit import limiter
@@ -85,6 +86,11 @@ async def submit_contact_message(
             detail="Unable to send your message right now",
         ) from error
 
+    await record_server_event(
+        getattr(request.app.state, "database", None),
+        event="contact_submitted",
+        path="/contact",
+    )
     return ContactResponse(
         status="success",
         message="Your message has been sent successfully.",

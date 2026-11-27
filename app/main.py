@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.admin.routes import admin_router
+from app.analytics.middleware import set_up_api_metrics
+from app.analytics.routes import admin_analytics_router, analytics_router
 from app.contact.routes import contact_router
 from app.db.connection import init_db
 from app.event_subscriptions.routes import event_subscriptions_router
@@ -57,6 +59,11 @@ def register_routers(app: FastAPI) -> None:
         tags=["Event Subscriptions"],
     )
     app.include_router(
+        analytics_router,
+        prefix=f"{base_prefix}/analytics",
+        tags=["Analytics"],
+    )
+    app.include_router(
         executives_router,
         prefix=f"{base_prefix}/executives",
         tags=["Executives"],
@@ -70,6 +77,11 @@ def register_routers(app: FastAPI) -> None:
         tags=["Member Applications"],
     )
     app.include_router(admin_router, prefix=f"{base_prefix}/admin", tags=["Admin"])
+    app.include_router(
+        admin_analytics_router,
+        prefix=f"{base_prefix}/admin/metrics",
+        tags=["Admin"],
+    )
     app.include_router(
         admin_members_router,
         prefix=f"{base_prefix}/admin/members",
@@ -115,6 +127,7 @@ def register_routers(app: FastAPI) -> None:
 def create_app() -> FastAPI:
     app = FastAPI(title="Pillars FC API", version="0.1.0", lifespan=lifespan)
     register_middleware(app)
+    set_up_api_metrics(app)
     register_routers(app)
     return app
 

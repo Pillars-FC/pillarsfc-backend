@@ -1,3 +1,4 @@
+import logging
 import re
 import secrets
 from datetime import datetime, timezone
@@ -19,12 +20,15 @@ from fastapi import (
     status,
 )
 from pydantic import ValidationError
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.concurrency import run_in_threadpool
 
 from app.admin.auth import require_admin, verify_origin
 from app.core.config import get_settings
 from app.members.schemas import (
+    AdminMember,
+    AdminMemberResponse,
+    AdminMembersResponse,
     Member,
     MemberApplication,
     MemberApplicationCreate,
@@ -33,12 +37,15 @@ from app.members.schemas import (
     MemberApplicationSubmitted,
     MemberApplicationSubmittedResponse,
     MemberCreate,
+    MemberDeletedResponse,
     MemberDetail,
     MemberDetailResponse,
     MemberRegistration,
     MemberRegistrationCreate,
     MemberResponse,
+    MembershipStatus,
     MembersResponse,
+    MemberUpdate,
     PreferredPosition,
 )
 from app.middlewares.rate_limit import limiter
@@ -47,6 +54,7 @@ members_router = APIRouter()
 member_applications_router = APIRouter()
 admin_members_router = APIRouter(dependencies=[Depends(require_admin)])
 admin_applications_router = APIRouter(dependencies=[Depends(require_admin)])
+logger = logging.getLogger(__name__)
 MAX_IMAGE_SIZE = 5 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {
     "image/jpeg": (b"\xff\xd8\xff",),
@@ -70,6 +78,15 @@ def serialize_member(document: dict[str, Any]) -> Member:
         status=document.get("status", "active"),
         preferred_position=document.get("preferred_position"),
         image_url=document.get("image_url"),
+    )
+
+
+def serialize_admin_member(document: dict[str, Any]) -> AdminMember:
+    return AdminMember(
+        **serialize_member(document).model_dump(),
+        email=document["email"],
+        phone=document["phone"],
+        address=document["address"],
     )
 
 
@@ -198,6 +215,13 @@ async def upload_member_image(
             detail="The image service returned an invalid response",
         )
     return result
+
+
+async def destroy_member_image(public_id: str) -> None:
+    try:
+        await run_in_threadpool(cloudinary.uploader.destroy, public_id)
+    except CloudinaryError:
+        logger.exception("Could not remove member image %s from Cloudinary", public_id)
 
 
 @members_router.get(
@@ -432,6 +456,263 @@ async def create_member(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Unable to generate a unique membership ID",
     )
+
+
+@admin_members_router.get(
+    "",
+    summary="List members for administration",
+    response_model=AdminMembersResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def list_admin_members(
+    request: Request,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=100),
+    member_status: MembershipStatus | None = Query(default=None, alias="status"),
+) -> AdminMembersResponse:
+    query: dict[str, Any] = {"status": {"$in": ["active", "inactive"]}}
+    if member_status:
+        query["status"] = member_status
+    if search and search.strip():
+        term = re.escape(search.strip())
+        query["$or"] = [
+            {"_id": {"$regex": term, "$options": "i"}},
+            {"name": {"$regex": term, "$options": "i"}},
+            {"email": {"$regex": term, "$options": "i"}},
+        ]
+
+    collection = request.app.state.database["members"]
+    total = await collection.count_documents(query)
+    projection = {
+        "_id": 1,
+        "name": 1,
+        "email": 1,
+        "phone": 1,
+        "address": 1,
+        "preferred_position": 1,
+        "image_url": 1,
+        "joined_at": 1,
+        "status": 1,
+    }
+    cursor = (
+        collection.find(query, projection)
+        .sort([("joined_at", -1), ("_id", 1)])
+        .skip(skip)
+        .limit(limit)
+    )
+    members = [serialize_admin_member(document) async for document in cursor]
+    return AdminMembersResponse(status="success", data=members, total=total)
+
+
+@admin_members_router.patch(
+    "/{membership_id}",
+    summary="Update a member",
+    response_model=AdminMemberResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def update_member(
+    request: Request,
+    membership_id: str = Path(min_length=1, max_length=40),
+    name: str = Form(),
+    email: str = Form(),
+    phone: str = Form(),
+    address: str = Form(),
+    preferred_position: str = Form(),
+    member_status: str = Form(alias="status"),
+    remove_image: bool = Form(default=False),
+    image: UploadFile | None = File(default=None),
+) -> AdminMemberResponse:
+    verify_origin(request)
+    try:
+        member_data = MemberUpdate.model_validate(
+            {
+                "name": name,
+                "email": email,
+                "phone": phone,
+                "address": address,
+                "preferred_position": preferred_position,
+                "status": member_status,
+            }
+        )
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=error.errors(include_input=False, include_context=False),
+        ) from error
+    if image is not None and remove_image:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose a replacement image or remove the current image, not both",
+        )
+
+    database = request.app.state.database
+    members = database["members"]
+    member = await members.find_one({"_id": membership_id})
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Member not found",
+        )
+
+    image_content = await read_member_image(image)
+    image_result = (
+        await upload_member_image(
+            image_content,
+            f"{membership_id}-{secrets.token_hex(4)}",
+        )
+        if image_content is not None
+        else None
+    )
+    updates: dict[str, Any] = {
+        "name": member_data.name,
+        "email": str(member_data.email),
+        "phone": member_data.phone,
+        "address": member_data.address,
+        "preferred_position": member_data.preferred_position,
+        "status": member_data.status,
+    }
+    unset: dict[str, str] = {}
+    if image_result is not None:
+        updates["image_url"] = image_result["secure_url"]
+        updates["image_public_id"] = image_result["public_id"]
+    elif remove_image:
+        unset.update({"image_url": "", "image_public_id": ""})
+
+    accounts = database["member_accounts"]
+    previous_email = str(member["email"]).casefold()
+    updated_email = str(member_data.email).casefold()
+    account_email_changed = previous_email != updated_email
+    if account_email_changed:
+        try:
+            await accounts.update_many(
+                {"membership_id": membership_id},
+                {"$set": {"email_normalized": updated_email}},
+            )
+        except DuplicateKeyError as error:
+            if image_result is not None:
+                await destroy_member_image(image_result["public_id"])
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another member account already uses this email address",
+            ) from error
+        except PyMongoError as error:
+            if image_result is not None:
+                await destroy_member_image(image_result["public_id"])
+            logger.exception("Could not update member account email")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to update member account",
+            ) from error
+
+    update_document: dict[str, Any] = {"$set": updates}
+    if unset:
+        update_document["$unset"] = unset
+    try:
+        result = await members.update_one(
+            {"_id": membership_id},
+            update_document,
+        )
+    except PyMongoError as error:
+        if account_email_changed:
+            try:
+                await accounts.update_many(
+                    {"membership_id": membership_id},
+                    {"$set": {"email_normalized": previous_email}},
+                )
+            except PyMongoError:
+                logger.exception("Could not restore member account email after update failure")
+        if image_result is not None:
+            await destroy_member_image(image_result["public_id"])
+        logger.exception("Could not update member %s", membership_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update member",
+        ) from error
+
+    if result.matched_count != 1:
+        if account_email_changed:
+            try:
+                await accounts.update_many(
+                    {"membership_id": membership_id},
+                    {"$set": {"email_normalized": previous_email}},
+                )
+            except PyMongoError:
+                logger.exception("Could not restore member account email after member removal")
+        if image_result is not None:
+            await destroy_member_image(image_result["public_id"])
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Member not found",
+        )
+
+    if (
+        (image_result is not None or remove_image)
+        and member.get("image_public_id")
+        and not member.get("source_application_id")
+    ):
+        await destroy_member_image(member["image_public_id"])
+
+    updated_member = {**member, **updates}
+    if unset:
+        updated_member.pop("image_url", None)
+        updated_member.pop("image_public_id", None)
+    return AdminMemberResponse(
+        status="success",
+        data=serialize_admin_member(updated_member),
+    )
+
+
+@admin_members_router.delete(
+    "/{membership_id}",
+    summary="Permanently delete a member",
+    response_model=MemberDeletedResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def delete_member(
+    request: Request,
+    membership_id: str = Path(min_length=1, max_length=40),
+) -> MemberDeletedResponse:
+    verify_origin(request)
+    database = request.app.state.database
+    members = database["members"]
+    accounts = database["member_accounts"]
+    member = await members.find_one(
+        {"_id": membership_id},
+        {"image_public_id": 1, "source_application_id": 1},
+    )
+    try:
+        await accounts.delete_many({"membership_id": membership_id})
+    except PyMongoError as error:
+        logger.exception("Could not delete member account %s", membership_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to delete member account",
+        ) from error
+
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Member not found",
+        )
+
+    try:
+        result = await members.delete_one({"_id": membership_id})
+    except PyMongoError as error:
+        logger.exception("Could not delete member %s", membership_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to delete member",
+        ) from error
+    if result.deleted_count != 1:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Member not found",
+        )
+
+    if member.get("image_public_id") and not member.get("source_application_id"):
+        await destroy_member_image(member["image_public_id"])
+    return MemberDeletedResponse(status="success", membership_id=membership_id)
 
 
 @admin_applications_router.get(

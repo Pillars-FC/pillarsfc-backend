@@ -18,6 +18,10 @@ class NewsCreate(BaseModel):
         return value.upper()
 
 
+class NewsUpdate(NewsCreate):
+    pass
+
+
 class NewsImage(BaseModel):
     url: str
     alt: str
@@ -51,3 +55,13 @@ class NewsArticleResponse(BaseModel):
 class NewsCreatedResponse(BaseModel):
     status: Literal["success"]
     data: NewsArticle
+
+
+class NewsUpdatedResponse(BaseModel):
+    status: Literal["success"]
+    data: NewsArticle
+
+
+class NewsDeletedResponse(BaseModel):
+    status: Literal["success"]
+    slug: str

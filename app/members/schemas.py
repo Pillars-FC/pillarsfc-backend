@@ -28,6 +28,10 @@ class MemberCreate(MemberContact):
     name: str = Field(min_length=2, max_length=120)
 
 
+class MemberUpdate(MemberCreate):
+    status: MembershipStatus
+
+
 class MemberApplicationCreate(MemberContact):
     first_name: str = Field(min_length=1, max_length=60)
     last_name: str = Field(min_length=1, max_length=60)
@@ -96,6 +100,28 @@ class Member(BaseModel):
     status: MembershipStatus
     preferred_position: PreferredPosition | None = None
     image_url: str | None = None
+
+
+class AdminMember(Member):
+    email: EmailStr
+    phone: str
+    address: str
+
+
+class AdminMembersResponse(BaseModel):
+    status: Literal["success"]
+    data: list[AdminMember]
+    total: int
+
+
+class AdminMemberResponse(BaseModel):
+    status: Literal["success"]
+    data: AdminMember
+
+
+class MemberDeletedResponse(BaseModel):
+    status: Literal["success"]
+    membership_id: str
 
 
 class MemberRegistration(BaseModel):
