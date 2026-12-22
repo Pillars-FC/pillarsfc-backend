@@ -43,7 +43,7 @@ def admin_news_app(collection: SimpleNamespace) -> FastAPI:
 
 
 @pytest.mark.anyio
-async def test_admin_update_changes_article_and_gallery_images(
+async def test_admin_update_changes_article_and_gallery_media(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     collection = SimpleNamespace(
@@ -56,9 +56,17 @@ async def test_admin_update_changes_article_and_gallery_images(
             "public_id": "pillars-fc/news/new-cover",
         }
     )
+    upload_gallery_media = AsyncMock(
+        return_value={
+            "secure_url": "https://videos.example.com/new-highlight.mp4",
+            "public_id": "pillars-fc/news/new-highlight",
+            "resource_type": "video",
+        }
+    )
     cleanup_images = AsyncMock()
     monkeypatch.setattr(news_routes, "upload_member_image", upload_image)
-    monkeypatch.setattr(news_routes, "cleanup_uploaded_images", cleanup_images)
+    monkeypatch.setattr(news_routes, "upload_gallery_media", upload_gallery_media)
+    monkeypatch.setattr(news_routes, "cleanup_uploaded_media", cleanup_images)
     app = admin_news_app(collection)
 
     async with AsyncClient(
@@ -78,6 +86,14 @@ async def test_admin_update_changes_article_and_gallery_images(
                     "cover_image",
                     ("cover.jpg", b"\xff\xd8\xfftest-image", "image/jpeg"),
                 ),
+                (
+                    "gallery",
+                    (
+                        "highlight.mp4",
+                        b"\x00\x00\x00\x18ftypisomvideo",
+                        "video/mp4",
+                    ),
+                ),
                 ("remove_gallery_urls", (None, GALLERY_URL)),
             ],
             headers={"origin": "http://testserver"},
@@ -89,17 +105,23 @@ async def test_admin_update_changes_article_and_gallery_images(
     assert article["slug"] == NEWS_SLUG
     assert article["cover_image_url"] == "https://images.example.com/new-cover.jpg"
     assert [image["url"] for image in article["gallery"]] == [
-        "https://images.example.com/kept-gallery.jpg"
+        "https://images.example.com/kept-gallery.jpg",
+        "https://videos.example.com/new-highlight.mp4",
     ]
+    assert article["gallery"][1]["type"] == "video"
     assert article["published_at"].startswith("2026-01-01")
     update_query, update_document = collection.update_one.await_args.args
     assert update_query == {"slug": NEWS_SLUG}
     assert "slug" not in update_document["$set"]
     upload_image.assert_awaited_once()
+    upload_gallery_media.assert_awaited_once()
+    media_args = upload_gallery_media.await_args.args
+    assert media_args[:2] == (b"\x00\x00\x00\x18ftypisomvideo", "video")
+    assert media_args[2].startswith("club-update-gallery-1-")
     cleanup_images.assert_awaited_once_with(
         [
-            {"public_id": "pillars-fc/news/old-cover"},
-            {"public_id": "pillars-fc/news/old-gallery"},
+            {"public_id": "pillars-fc/news/old-cover", "resource_type": "image"},
+            {"public_id": "pillars-fc/news/old-gallery", "resource_type": "image"},
         ]
     )
 
@@ -108,12 +130,24 @@ async def test_admin_update_changes_article_and_gallery_images(
 async def test_admin_delete_removes_article_and_its_cloudinary_images(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    document = {
+        **NEWS_DOCUMENT,
+        "gallery": [
+            *NEWS_DOCUMENT["gallery"],
+            {
+                "url": "https://videos.example.com/old-highlight.mp4",
+                "public_id": "pillars-fc/news/old-highlight",
+                "alt": "Old gallery video",
+                "type": "video",
+            },
+        ],
+    }
     collection = SimpleNamespace(
-        find_one=AsyncMock(return_value=NEWS_DOCUMENT),
+        find_one=AsyncMock(return_value=document),
         delete_one=AsyncMock(return_value=SimpleNamespace(deleted_count=1)),
     )
     cleanup_images = AsyncMock()
-    monkeypatch.setattr(news_routes, "cleanup_uploaded_images", cleanup_images)
+    monkeypatch.setattr(news_routes, "cleanup_uploaded_media", cleanup_images)
     app = admin_news_app(collection)
 
     async with AsyncClient(
@@ -129,8 +163,9 @@ async def test_admin_delete_removes_article_and_its_cloudinary_images(
     collection.delete_one.assert_awaited_once_with({"slug": NEWS_SLUG})
     cleanup_images.assert_awaited_once_with(
         [
-            {"public_id": "pillars-fc/news/old-cover"},
-            {"public_id": "pillars-fc/news/old-gallery"},
-            {"public_id": "pillars-fc/news/kept-gallery"},
+            {"public_id": "pillars-fc/news/old-cover", "resource_type": "image"},
+            {"public_id": "pillars-fc/news/old-gallery", "resource_type": "image"},
+            {"public_id": "pillars-fc/news/kept-gallery", "resource_type": "image"},
+            {"public_id": "pillars-fc/news/old-highlight", "resource_type": "video"},
         ]
     )

@@ -22,9 +22,10 @@ class NewsUpdate(NewsCreate):
     pass
 
 
-class NewsImage(BaseModel):
+class NewsGalleryMedia(BaseModel):
     url: str
     alt: str
+    type: Literal["image", "video"] = "image"
 
 
 class NewsCard(BaseModel):
@@ -38,7 +39,7 @@ class NewsCard(BaseModel):
 
 class NewsArticle(NewsCard):
     content: str
-    gallery: list[NewsImage] = Field(default_factory=list)
+    gallery: list[NewsGalleryMedia] = Field(default_factory=list)
 
 
 class NewsListResponse(BaseModel):

@@ -4,6 +4,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any
 
+import cloudinary
 import cloudinary.uploader
 from cloudinary.exceptions import Error as CloudinaryError
 from fastapi import (
@@ -23,6 +24,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.concurrency import run_in_threadpool
 
 from app.admin.auth import require_admin, verify_origin
+from app.core.config import get_settings
 from app.members.routes import read_member_image, upload_member_image
 from app.news.schemas import (
     NewsArticle,
@@ -31,7 +33,7 @@ from app.news.schemas import (
     NewsCreate,
     NewsCreatedResponse,
     NewsDeletedResponse,
-    NewsImage,
+    NewsGalleryMedia,
     NewsListResponse,
     NewsUpdate,
     NewsUpdatedResponse,
@@ -41,6 +43,12 @@ logger = logging.getLogger(__name__)
 news_router = APIRouter()
 admin_news_router = APIRouter(dependencies=[Depends(require_admin)])
 MAX_GALLERY_IMAGES = 10
+MAX_VIDEO_SIZE = 50 * 1024 * 1024
+ALLOWED_GALLERY_VIDEO_TYPES = {
+    "video/mp4": ["mp4"],
+    "video/quicktime": ["mov"],
+    "video/webm": ["webm"],
+}
 
 
 def create_slug(title: str) -> str:
@@ -67,19 +75,135 @@ def serialize_news_article(document: dict[str, Any]) -> NewsArticle:
         **serialize_news_card(document).model_dump(),
         content=document["content"],
         gallery=[
-            NewsImage(url=image["url"], alt=image["alt"])
+            NewsGalleryMedia(
+                url=image["url"],
+                alt=image["alt"],
+                type=image.get("type", "image"),
+            )
             for image in document.get("gallery", [])
         ],
     )
 
 
-async def cleanup_uploaded_images(images: list[dict[str, Any]]) -> None:
-    for image in images:
+async def read_gallery_media(
+    media: UploadFile,
+) -> tuple[str, bytes] | None:
+    if not media.filename and media.size in (0, None):
+        if not await media.read(1):
+            return None
+        await media.seek(0)
+
+    content_type = media.content_type or ""
+    if content_type.startswith("image/"):
+        content = await read_member_image(media)
+        return ("image", content) if content is not None else None
+
+    if content_type not in ALLOWED_GALLERY_VIDEO_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Upload a JPEG, PNG, WebP, MP4, MOV, or WebM gallery file",
+        )
+
+    if media.size is not None and media.size > MAX_VIDEO_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Video must be {MAX_VIDEO_SIZE // (1024 * 1024)} MB or smaller",
+        )
+    content = await media.read(MAX_VIDEO_SIZE + 1)
+    if len(content) > MAX_VIDEO_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Video must be {MAX_VIDEO_SIZE // (1024 * 1024)} MB or smaller",
+        )
+
+    signature_matches = (
+        content_type == "video/webm" and content.startswith(b"\x1a\x45\xdf\xa3")
+    ) or (
+        content_type in {"video/mp4", "video/quicktime"}
+        and len(content) >= 8
+        and content[4:8] == b"ftyp"
+    )
+    if not signature_matches:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="The uploaded file does not match its video type",
+        )
+    return ("video", content)
+
+
+async def upload_gallery_media(
+    content: bytes,
+    media_type: str,
+    public_id: str,
+) -> dict[str, Any]:
+    if media_type == "image":
+        result = await upload_member_image(
+            content,
+            public_id,
+            folder="pillars-fc/news",
+        )
+        return {**result, "resource_type": "image"}
+
+    settings = get_settings()
+    credentials = (
+        settings.CLOUDINARY_CLOUD_NAME,
+        settings.CLOUDINARY_API_KEY,
+        settings.CLOUDINARY_API_SECRET,
+    )
+    if not all(credentials):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="News media uploads are not configured",
+        )
+
+    cloudinary.config(
+        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+        api_key=settings.CLOUDINARY_API_KEY,
+        api_secret=settings.CLOUDINARY_API_SECRET,
+        secure=True,
+    )
+    try:
+        result = await run_in_threadpool(
+            cloudinary.uploader.upload,
+            content,
+            public_id=public_id,
+            folder="pillars-fc/news",
+            resource_type="video",
+            overwrite=False,
+            unique_filename=True,
+            allowed_formats=sorted(
+                {
+                    format_name
+                    for formats in ALLOWED_GALLERY_VIDEO_TYPES.values()
+                    for format_name in formats
+                }
+            ),
+        )
+    except CloudinaryError as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The video upload failed",
+        ) from error
+
+    if not isinstance(result.get("secure_url"), str):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The media service returned an invalid response",
+        )
+    return {**result, "resource_type": "video"}
+
+
+async def cleanup_uploaded_media(media_items: list[dict[str, Any]]) -> None:
+    for media in media_items:
         try:
-            await run_in_threadpool(cloudinary.uploader.destroy, image["public_id"])
+            await run_in_threadpool(
+                cloudinary.uploader.destroy,
+                media["public_id"],
+                resource_type=media.get("resource_type", "image"),
+            )
         except CloudinaryError:
             logger.exception(
-                "Could not remove an uncommitted news image from Cloudinary"
+                "Could not remove an uncommitted news asset from Cloudinary"
             )
 
 
@@ -164,7 +288,7 @@ async def create_news_article(
     if len(gallery_files) > MAX_GALLERY_IMAGES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} images",
+            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} items",
         )
 
     try:
@@ -189,11 +313,11 @@ async def create_news_article(
             detail="A cover image is required",
         )
 
-    gallery_contents: list[bytes] = []
-    for gallery_image in gallery_files:
-        image_content = await read_member_image(gallery_image)
-        if image_content is not None:
-            gallery_contents.append(image_content)
+    gallery_contents: list[tuple[str, bytes]] = []
+    for gallery_media in gallery_files:
+        media_content = await read_gallery_media(gallery_media)
+        if media_content is not None:
+            gallery_contents.append(media_content)
 
     collection = request.app.state.database["news"]
     base_slug = create_slug(news_data.title)
@@ -202,26 +326,34 @@ async def create_news_article(
         slug = f"{base_slug}-{secrets.token_hex(3)}"
 
     upload_key = secrets.token_hex(4)
-    uploaded_images: list[dict[str, Any]] = []
+    uploaded_media: list[dict[str, Any]] = []
+    cover_result: dict[str, Any] | None = None
     try:
         cover_result = await upload_member_image(
             cover_content,
             f"{slug}-cover-{upload_key}",
             folder="pillars-fc/news",
         )
-        uploaded_images.append(cover_result)
         gallery_results: list[dict[str, Any]] = []
-        for index, image_content in enumerate(gallery_contents, start=1):
-            image_result = await upload_member_image(
-                image_content,
+        for index, (media_type, media_content) in enumerate(gallery_contents, start=1):
+            media_result = await upload_gallery_media(
+                media_content,
+                media_type,
                 f"{slug}-gallery-{index}-{upload_key}",
-                folder="pillars-fc/news",
             )
-            uploaded_images.append(image_result)
-            gallery_results.append(image_result)
+            uploaded_media.append(media_result)
+            gallery_results.append({**media_result, "type": media_type})
     except HTTPException:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [*uploaded_media, *([cover_result] if cover_result else [])]
+        )
         raise
+
+    if cover_result is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The cover image upload failed",
+        )
 
     published_at = datetime.now(timezone.utc)
     document = {
@@ -234,24 +366,35 @@ async def create_news_article(
         "cover_image_public_id": cover_result["public_id"],
         "gallery": [
             {
-                "url": image["secure_url"],
-                "public_id": image["public_id"],
-                "alt": f"{news_data.title} gallery photo {index}",
+                "url": media["secure_url"],
+                "public_id": media["public_id"],
+                "alt": f"{news_data.title} gallery {media['type']} {index}",
+                "type": media["type"],
             }
-            for index, image in enumerate(gallery_results, start=1)
+            for index, media in enumerate(gallery_results, start=1)
         ],
         "published_at": published_at,
     }
     try:
         await collection.insert_one(document)
     except DuplicateKeyError as error:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [
+                *uploaded_media,
+                {"public_id": cover_result["public_id"], "resource_type": "image"},
+            ]
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A news article with this URL already exists; please retry",
         ) from error
     except PyMongoError as error:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [
+                *uploaded_media,
+                {"public_id": cover_result["public_id"], "resource_type": "image"},
+            ]
+        )
         logger.exception("Could not save a news article")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -285,7 +428,7 @@ async def update_news_article(
     if len(gallery_files) > MAX_GALLERY_IMAGES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} images",
+            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} items",
         )
 
     try:
@@ -331,21 +474,21 @@ async def update_news_article(
     ]
 
     cover_content = await read_member_image(cover_image)
-    gallery_contents: list[bytes] = []
-    for gallery_image in gallery_files:
-        image_content = await read_member_image(gallery_image)
-        if image_content is not None:
-            gallery_contents.append(image_content)
+    gallery_contents: list[tuple[str, bytes]] = []
+    for gallery_media in gallery_files:
+        media_content = await read_gallery_media(gallery_media)
+        if media_content is not None:
+            gallery_contents.append(media_content)
 
     if (requested_removals or gallery_contents) and (
         len(remaining_gallery) + len(gallery_contents) > MAX_GALLERY_IMAGES
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} images",
+            detail=f"A news gallery can contain at most {MAX_GALLERY_IMAGES} items",
         )
 
-    uploaded_images: list[dict[str, Any]] = []
+    uploaded_media: list[dict[str, Any]] = []
     cover_result: dict[str, Any] | None = None
     new_gallery: list[dict[str, Any]] = []
     upload_key = secrets.token_hex(4)
@@ -356,23 +499,25 @@ async def update_news_article(
                 f"{slug}-cover-{upload_key}",
                 folder="pillars-fc/news",
             )
-            uploaded_images.append(cover_result)
-        for index, image_content in enumerate(gallery_contents, start=1):
-            image_result = await upload_member_image(
-                image_content,
+        for index, (media_type, media_content) in enumerate(gallery_contents, start=1):
+            media_result = await upload_gallery_media(
+                media_content,
+                media_type,
                 f"{slug}-gallery-{index}-{upload_key}",
-                folder="pillars-fc/news",
             )
-            uploaded_images.append(image_result)
+            uploaded_media.append(media_result)
             new_gallery.append(
                 {
-                    "url": image_result["secure_url"],
-                    "public_id": image_result["public_id"],
-                    "alt": f"{news_data.title} gallery photo {len(remaining_gallery) + index}",
+                    "url": media_result["secure_url"],
+                    "public_id": media_result["public_id"],
+                    "alt": f"{news_data.title} gallery {media_type} {len(remaining_gallery) + index}",
+                    "type": media_type,
                 }
             )
     except HTTPException:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [*uploaded_media, *([cover_result] if cover_result else [])]
+        )
         raise
 
     updated_gallery = [*remaining_gallery, *new_gallery]
@@ -393,28 +538,37 @@ async def update_news_article(
             {"$set": updates},
         )
     except PyMongoError as error:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [*uploaded_media, *([cover_result] if cover_result else [])]
+        )
         logger.exception("Could not update news article %s", slug)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to save this news article right now",
         ) from error
     if result.matched_count != 1:
-        await cleanup_uploaded_images(uploaded_images)
+        await cleanup_uploaded_media(
+            [*uploaded_media, *([cover_result] if cover_result else [])]
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="News article not found",
         )
 
-    old_images: list[dict[str, Any]] = []
+    old_media: list[dict[str, Any]] = []
     if cover_result is not None and document.get("cover_image_public_id"):
-        old_images.append({"public_id": document["cover_image_public_id"]})
-    old_images.extend(
-        {"public_id": image["public_id"]}
+        old_media.append(
+            {"public_id": document["cover_image_public_id"], "resource_type": "image"}
+        )
+    old_media.extend(
+        {
+            "public_id": image["public_id"],
+            "resource_type": image.get("type", "image"),
+        }
         for image in existing_gallery
         if image["url"] in requested_removals and image.get("public_id")
     )
-    await cleanup_uploaded_images(old_images)
+    await cleanup_uploaded_media(old_media)
 
     updated_document = {**document, **updates}
     return NewsUpdatedResponse(
@@ -462,13 +616,21 @@ async def delete_news_article(
             detail="News article not found",
         )
 
-    images = []
+    media_items: list[dict[str, Any]] = []
     if document.get("cover_image_public_id"):
-        images.append({"public_id": document["cover_image_public_id"]})
-    images.extend(
-        {"public_id": image["public_id"]}
+        media_items.append(
+            {
+                "public_id": document["cover_image_public_id"],
+                "resource_type": "image",
+            }
+        )
+    media_items.extend(
+        {
+            "public_id": image["public_id"],
+            "resource_type": image.get("type", "image"),
+        }
         for image in document.get("gallery", [])
         if image.get("public_id")
     )
-    await cleanup_uploaded_images(images)
+    await cleanup_uploaded_media(media_items)
     return NewsDeletedResponse(status="success", slug=slug)
